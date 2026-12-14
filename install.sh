@@ -5,7 +5,7 @@
 # Bringt eine frische Mint-Cinnamon-HWE-Installation (22.x) auf einen
 # Stand, der mit der neuen Hardware sauber läuft.
 #
-# Hintergrund (Stand Sept. 2026, Kernel 6.17):
+# Hintergrund (Stand Dez. 2026, Kernel 7.0):
 #   - Das Samsung-OLED-Panel (ATNA40HQ09) kann PSR und Panel Replay
 #     (Self-Refresh aus panel-eigenem Frame-Cache). Beides ist auf dem
 #     xe-Treiber für Panther Lake noch nicht sauber:
@@ -17,11 +17,14 @@
 #     xe.enable_psr=0 schaltet nur PSR ab, Panel Replay springt dann
 #     stillschweigend ein. Beide müssen aus. enable_dc/enable_fbc
 #     (Display-C-States / Framebuffer Compression) sind NICHT nötig —
-#     einzeln gegengeprüft.
-#   - Audio (Cirrus SoundWire-Codecs): der reguläre HWE-Kernel hat
-#     keine ACPI-Match-Tabelle für diese Konfiguration -> nur "Dummy
-#     Output". Ubuntus OEM-Kernel (linux-oem-24.04d) trägt die
-#     Lenovo-Patches, damit läuft der Sound. Selbe Hauptversion 6.17.
+#     einzeln gegengeprüft (unter 6.17). Unter 7.0 bleiben beide
+#     Parameter gesetzt, ohne sie ist dort nicht erneut getestet.
+#   - Audio (Cirrus SoundWire-Codecs): der HWE-Kernel 6.17 hatte keine
+#     ACPI-Match-Tabelle für diese Konfiguration -> nur "Dummy Output".
+#     Frühere Versionen dieses Skripts haben deshalb Ubuntus OEM-Kernel
+#     installiert. Ab HWE-Kernel 7.0 läuft der Sound mit dem regulären
+#     Kernel; linux-oem-24.04d ist seit Ende Nov. 2026 ohnehin nur noch
+#     ein Verweis auf linux-generic-hwe-24.04.
 #   - Cinnamon on Wayland: Muffin meldet xdg_output im physischen
 #     Layout-Modus falsch (logisch = physisch), dadurch rendert Firefox
 #     mit Scale 1 und ist unscharf. Fix: logischer Layout-Modus per
@@ -31,7 +34,7 @@
 #
 # Was das Skript macht:
 #   1. Boot-Parameter xe.enable_psr=0 xe.enable_panel_replay=0
-#   2. OEM-Kernel installieren und als GRUB-Default setzen
+#   2. HWE-Kernel (7.0 oder neuer) installieren bzw. aktualisieren
 #   3. SOF-Audio-Firmware auf aktuellen Stand (sof-bin)
 #   4. fwupd für Firmware-Updates via LVFS
 #   5. power-profiles-daemon
@@ -58,7 +61,7 @@ INSTALL_XFCE=0
 for arg in "$@"; do
     case "$arg" in
         --with-xfce) INSTALL_XFCE=1 ;;
-        -h|--help)  sed -n '2,50p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,/^$/p' "$0"; exit 0 ;;
         *) echo "Unbekannte Option: $arg" >&2; exit 1 ;;
     esac
 done
@@ -92,10 +95,10 @@ echo
 
 # --- 1. Boot-Parameter ------------------------------------------------------
 
-echo "[1/7] xe-Boot-Parameter setzen (PSR + Panel Replay aus)"
+echo "[1/6] xe-Boot-Parameter setzen (PSR + Panel Replay aus)"
 
 GRUB_FILE=/etc/default/grub
-sudo cp -n "$GRUB_FILE" "${GRUB_FILE}.orig"   # einmalige Sicherung
+sudo cp --update=none "$GRUB_FILE" "${GRUB_FILE}.orig"   # einmalige Sicherung
 
 XE_PARAMS="xe.enable_psr=0 xe.enable_panel_replay=0"
 for param in $XE_PARAMS; do
@@ -107,49 +110,39 @@ for param in $XE_PARAMS; do
     fi
 done
 
-# Altlasten aus früheren Versionen dieses Skripts entfernen
+# Altlasten aus früheren Versionen dieses Skripts entfernen: die dc/fbc-
+# Parameter und den fest gespeicherten OEM-Kernel als GRUB-Default. Danach
+# startet wieder, wie bei Mint üblich, der neueste Kernel.
 sudo sed -i 's| xe.enable_dc=0||; s| xe.enable_fbc=0||' "$GRUB_FILE"
-
-# --- 2. OEM-Kernel ----------------------------------------------------------
-
-echo "[2/7] OEM-Kernel installieren"
-
-sudo apt update -qq
-sudo apt install -y linux-oem-24.04d linux-headers-oem-24.04d
-
-echo "[3/7] OEM-Kernel als GRUB-Default setzen"
-
-# GRUB_DEFAULT=saved + grub-set-default: unabhängig vom Release-Namen
-# (Wilma/Zena/...). Gesucht wird über die menuentry-IDs in grub.cfg, nicht
-# über die Titel (die sind je nach Locale übersetzt). grub.cfg ist nur für
-# root lesbar, daher sudo.
-if grep -q '^GRUB_DEFAULT=' "$GRUB_FILE"; then
-    sudo sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=saved|' "$GRUB_FILE"
-else
-    echo 'GRUB_DEFAULT=saved' | sudo tee -a "$GRUB_FILE" >/dev/null
+if grep -q '^GRUB_DEFAULT=saved' "$GRUB_FILE" \
+    && grep -q '^saved_entry=.*-oem-' <<< "$(sudo grub-editenv list 2>/dev/null)"; then
+    sudo sed -i 's|^GRUB_DEFAULT=saved|GRUB_DEFAULT=0|' "$GRUB_FILE"
+    sudo grub-editenv - unset saved_entry
+    echo "      → GRUB-Default vom OEM-Kernel auf den neuesten Kernel umgestellt"
 fi
+
 sudo update-grub
 
-OEM_VERSION="$(dpkg -l | awk '/^ii.*linux-image-.*-oem/ {print $2}' \
-    | grep -oP '\d+\.\d+\.\d+-\d+-oem' | sort -V | tail -1 || true)"
+# --- 2. Kernel --------------------------------------------------------------
+# Sound gibt es erst ab Kernel 7.0. apt install zieht das HWE-Metapaket auch
+# dann auf den aktuellen Stand, wenn es schon installiert ist.
 
-GRUB_CFG=/boot/grub/grub.cfg
-if [[ -n "$OEM_VERSION" ]]; then
-    SUBMENU_ID="$(sudo grep -oP "^submenu .*'\Kgnulinux-advanced-[^']+" "$GRUB_CFG" | head -1 || true)"
-    ENTRY_ID="$(sudo grep -oP "'\Kgnulinux-${OEM_VERSION}-advanced-[^']+" "$GRUB_CFG" | head -1 || true)"
-    if [[ -n "$SUBMENU_ID" && -n "$ENTRY_ID" ]]; then
-        sudo grub-set-default "${SUBMENU_ID}>${ENTRY_ID}"
-        echo "      → Default: $OEM_VERSION"
-    else
-        echo "      WARNUNG: GRUB-Eintrag für $OEM_VERSION nicht gefunden — beim Booten manuell wählen!"
-    fi
+echo "[2/6] HWE-Kernel installieren bzw. aktualisieren"
+
+sudo apt update -qq
+sudo apt install -y linux-generic-hwe-24.04 linux-headers-generic-hwe-24.04
+
+KERNEL_VERSION="$(dpkg -l 'linux-image-[0-9]*-generic' 2>/dev/null | awk '/^ii/ {print $2}' \
+    | grep -oP '\d+\.\d+\.\d+-\d+-generic' | sort -V | tail -1 || true)"
+if [[ -n "$KERNEL_VERSION" && "${KERNEL_VERSION%%.*}" -ge 7 ]]; then
+    echo "      → neuester Kernel: $KERNEL_VERSION"
 else
-    echo "      WARNUNG: OEM-Kernel-Version nicht ermittelbar — beim Booten manuell wählen!"
+    echo "      WARNUNG: kein Kernel ab 7.0 installiert${KERNEL_VERSION:+ (neuester: $KERNEL_VERSION)} — ohne ihn kein Sound!"
 fi
 
-# --- 4. SOF Audio Firmware --------------------------------------------------
+# --- 3. SOF Audio Firmware --------------------------------------------------
 
-echo "[4/7] SOF Audio Firmware (sof-bin) aktualisieren"
+echo "[3/6] SOF Audio Firmware (sof-bin) aktualisieren"
 
 SOF_BIN_VERSION="2025.12.2"
 SOF_BIN_URL="https://github.com/thesofproject/sof-bin/releases/download/v${SOF_BIN_VERSION}/sof-bin-${SOF_BIN_VERSION}.tar.gz"
@@ -166,9 +159,9 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 sudo update-initramfs -u -k all >/dev/null
 
-# --- 5. Firmware-Updates via LVFS -------------------------------------------
+# --- 4. Firmware-Updates via LVFS -------------------------------------------
 
-echo "[5/7] fwupd einrichten und Firmware-Stand prüfen"
+echo "[4/6] fwupd einrichten und Firmware-Stand prüfen"
 
 sudo apt install -y fwupd
 sudo fwupdmgr refresh --force >/dev/null 2>&1 || true
@@ -176,19 +169,19 @@ echo "      Verfügbare Updates:"
 sudo fwupdmgr get-updates 2>&1 | sed 's/^/        /' || true
 echo "      → Updates manuell installieren mit: sudo fwupdmgr update"
 
-# --- 6. Power Management ----------------------------------------------------
+# --- 5. Power Management ----------------------------------------------------
 
-echo "[6/7] Power Management"
+echo "[5/6] Power Management"
 
 sudo apt install -y power-profiles-daemon
 sudo systemctl enable --now power-profiles-daemon.service
 
-# --- 7. Wayland-Session: logischer Layout-Modus (User-Setting) --------------
+# --- 6. Wayland-Session: logischer Layout-Modus (User-Setting) --------------
 # Wirkt nur in "Cinnamon on Wayland": xdg_output liefert dann die korrekte
 # logische Größe (1440x900 bei Scale 2), Firefox rendert scharf.
 # Auf X11 ohne Effekt.
 
-echo "[7/7] Muffin: logischer Layout-Modus für die Wayland-Session"
+echo "[6/6] Muffin: logischer Layout-Modus für die Wayland-Session"
 
 gsettings set org.cinnamon.muffin experimental-features "['scale-monitor-framebuffer']" \
     && echo "      → gesetzt" || echo "      → Key nicht verfügbar, übersprungen"
@@ -206,13 +199,13 @@ echo
 echo "=== Fertig ==="
 echo
 echo "Nächste Schritte:"
-echo "  1. sudo reboot   (OEM-Kernel wird automatisch gewählt)"
+echo "  1. sudo reboot   (der neueste Kernel startet automatisch)"
 echo "  2. Cinnamon-(X11-)Session — Display und Audio sollten laufen."
 echo "     Beim allerersten Login fehlt gelegentlich das Panel; ein"
 echo "     zweiter Reboot behebt das."
 echo
 echo "Verifizieren:"
-echo "  uname -r                       # endet auf -oem"
+echo "  uname -r                       # 7.0 oder neuer, endet auf -generic"
 echo "  cat /proc/cmdline              # enthält enable_psr=0 enable_panel_replay=0"
 echo "  sudo head -2 /sys/kernel/debug/dri/0000:00:02.0/eDP-1/i915_psr_status"
 echo "                                 # 'PSR mode: disabled'"
@@ -220,4 +213,3 @@ echo "  aplay -l                       # mehr als nur HDMI-Devices"
 echo
 echo "Original-GRUB-Konfig: ${GRUB_FILE}.orig"
 echo
-
